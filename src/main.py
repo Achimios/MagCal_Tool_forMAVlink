@@ -3,11 +3,12 @@ main.py — MagCal Tool 入口
 MAVLink 磁力计数据 → 采集 → 椭球拟合校准 → 输出参数 + 3D 可视化
 
 用法:
+  python -m src.main                              # 启动 GUI (默认)
   python -m src.main -t tcp --host 10.0.0.1 --port 8880
   python -m src.main -t serial --serial-port COM3 --baud 115200
   python -m src.main -t udp --host 10.0.0.1 --port 8880 --local-port 8881
   python -m src.main -t ble --ble-name ESP32      # BLE 连接
-  python -m src.main --from-csv mag_data.csv     # 从文件加载
+  python -m src.main --from-csv mag_data.csv     # 从文件加载 (CLI)
 """
 
 import argparse
@@ -132,6 +133,13 @@ def collect_data(transport: Transport, extractor: MagExtractor, args) -> np.ndar
 
 # ────────── 主函数 ──────────
 def main():
+    # 无参数 → 启动 GUI
+    if len(sys.argv) <= 1:
+        from src.gui import launch_gui
+        launch_gui()
+        return
+
+    # 有参数 → CLI 模式
     parser = argparse.ArgumentParser(
         description="MAVLink 磁力计校准工具 (椭球拟合)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
