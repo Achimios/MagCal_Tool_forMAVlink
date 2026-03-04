@@ -10,6 +10,7 @@ import time
 import threading
 import asyncio
 from abc import ABC, abstractmethod
+from typing import Any
 
 
 class Transport(ABC):
@@ -199,7 +200,7 @@ class BLETransport(Transport):
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
-        self._client = None  # BleakClient, 延迟导入
+        self._client: Any = None  # BleakClient, 延迟导入
         self._connected = False
 
     def _start_loop(self):

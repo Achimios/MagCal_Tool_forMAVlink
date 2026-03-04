@@ -224,6 +224,17 @@ def plot_calibration(result: dict, block: bool = True):
         print("[可视化] matplotlib 未安装, 跳过绘图")
         return
 
+    # 中文字体: Windows 用微软雅黑, macOS 用 PingFang, Linux 用 Noto
+    import platform
+    _sys = platform.system()
+    if _sys == "Windows":
+        plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "Arial"]
+    elif _sys == "Darwin":
+        plt.rcParams["font.sans-serif"] = ["PingFang SC", "Heiti SC", "Arial"]
+    else:
+        plt.rcParams["font.sans-serif"] = ["Noto Sans CJK SC", "WenQuanYi Micro Hei", "Arial"]
+    plt.rcParams["axes.unicode_minus"] = False  # 负号显示
+
     raw = result["data_raw"]
     cal = result["data_cal"]
     hi = result["hard_iron"]
