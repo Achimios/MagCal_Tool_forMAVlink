@@ -1,0 +1,267 @@
+"""
+main.py — MagCal Tool 入口
+MAVLink 磁力计数据 → 采集 → 椭球拟合校准 → 输出参数 + 3D 可视化
+
+用法:
+  python -m src.main -t tcp --host 10.0.0.1 --port 8880
+  python -m src.main -t serial --serial-port COM3 --baud 115200
+  python -m src.main -t udp --host 10.0.0.1 --port 8880 --local-port 8881
+  python -m src.main -t ble --ble-name ESP32      # BLE 连接
+  python -m src.main --from-csv mag_data.csv     # 从文件加载
+"""
+
+import argparse
+import sys
+import time
+import signal
+import os
+import numpy as np
+
+from src.transport import Transport, TCPTransport, UDPTransport, SerialTransport, BLETransport
+from src.mag_extract import MagExtractor
+from src.calibration import compute_calibration, plot_calibration
+
+
+# ────────── 全局控制 ──────────
+collecting = True
+
+
+def signal_handler(sig, frame):
+    global collecting
+    if collecting:
+        print("\n\n  >>> Ctrl+C: 停止采集, 开始校准计算 <<<")
+        collecting = False
+    else:
+        print("\n  >>> 再次 Ctrl+C: 强制退出 <<<")
+        sys.exit(1)
+
+
+signal.signal(signal.SIGINT, signal_handler)
+
+
+# ────────── 构建 Transport ──────────
+def build_transport(args) -> Transport:
+    t = args.transport.lower()
+    if t == "tcp":
+        return TCPTransport(args.host, args.port, timeout=2.0)
+    elif t == "udp":
+        return UDPTransport(
+            remote_host=args.host,
+            remote_port=args.port,
+            local_port=args.local_port,
+            timeout=0.5
+        )
+    elif t in ("serial", "spp"):
+        if not args.serial_port:
+            print("[错误] --serial-port 必须指定 (如 COM3)")
+            sys.exit(1)
+        return SerialTransport(args.serial_port, args.baud, timeout=0.1)
+    elif t == "ble":
+        return BLETransport(
+            address=getattr(args, 'ble_address', None) or "",
+            device_name=getattr(args, 'ble_name', None) or "",
+            timeout=10.0
+        )
+    else:
+        print(f"[错误] 未知 transport: {t}")
+        sys.exit(1)
+
+
+# ────────── 保存/加载 CSV ──────────
+def save_csv(data: np.ndarray, path: str):
+    np.savetxt(path, data, delimiter=",", header="mx,my,mz", comments="", fmt="%.2f")
+    print(f"  [保存] {len(data)} 点 → {path}")
+
+
+def load_csv(path: str) -> np.ndarray:
+    data = np.loadtxt(path, delimiter=",", skiprows=1)
+    print(f"  [加载] {len(data)} 点 ← {path}")
+    return data
+
+
+# ────────── 实时采集 ──────────
+def collect_data(transport: Transport, extractor: MagExtractor, args) -> np.ndarray:
+    """实时采集磁力计数据, Ctrl+C 结束"""
+
+    # 请求数据流
+    if not args.no_request:
+        interval_us = int(1e6 / args.rate)
+        msg_id = {0: 27, 1: 116, 2: 129}.get(args.compass_id, 27)
+        extractor.request_message_interval(transport, msg_id=msg_id, interval_us=interval_us)
+        time.sleep(0.1)
+        extractor.request_data_stream(transport)
+        time.sleep(0.1)
+
+    print(f"\n{'='*50}")
+    print("  开始采集磁力计数据")
+    print("  请缓慢转动飞控, 覆盖各个方向")
+    print("  目标: 500+ 点, 覆盖球面")
+    print("  按 Ctrl+C 结束采集并开始校准")
+    print(f"{'='*50}\n")
+
+    mag_points: list[list[float]] = []
+    last_print = time.monotonic()
+    print_interval = 1.0
+
+    global collecting
+    collecting = True
+
+    while collecting:
+        raw = transport.read(4096)
+        if not raw:
+            continue
+
+        for mx, my, mz in extractor.parse_mag(raw):
+            # 跳过全零 (飞控未初始化)
+            if mx == 0 and my == 0 and mz == 0:
+                continue
+            mag_points.append([mx, my, mz])
+
+        # 定期打印进度
+        now = time.monotonic()
+        if now - last_print >= print_interval and mag_points:
+            n = len(mag_points)
+            last = mag_points[-1]
+            bar = "█" * min(n // 20, 30)
+            print(f"\r  点数: {n:5d}  最新: ({last[0]:+7.1f}, {last[1]:+7.1f}, {last[2]:+7.1f})  {bar}", end="", flush=True)
+            last_print = now
+
+    print(f"\n\n  采集完成: {len(mag_points)} 点\n")
+    return np.array(mag_points) if mag_points else np.array([]).reshape(0, 3)
+
+
+# ────────── 主函数 ──────────
+def main():
+    parser = argparse.ArgumentParser(
+        description="MAVLink 磁力计校准工具 (椭球拟合)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+示例:
+  # TCP 连接 ESP 透传
+  python -m src.main -t tcp --host 10.0.0.1 --port 8880
+
+  # UDP
+  python -m src.main -t udp --host 10.0.0.1 --port 8880 --local-port 8881
+
+  # 串口 / SPP 蓝牙
+  python -m src.main -t serial --serial-port COM3 --baud 115200
+
+  # BLE (Bluetooth Low Energy)
+  python -m src.main -t ble --ble-name ESP32
+  python -m src.main -t ble --ble-address AA:BB:CC:DD:EE:FF
+
+  # 从之前保存的 CSV 文件校准 (不需要连飞控)
+  python -m src.main --from-csv mag_data.csv
+
+  # 保存数据同时校准
+  python -m src.main -t tcp --host 10.0.0.1 --port 8880 --save-csv mag_data.csv
+        """
+    )
+
+    # 连接参数
+    parser.add_argument("-t", "--transport", default="tcp",
+                        choices=["tcp", "udp", "serial", "spp", "ble"],
+                        help="连接方式 (default: tcp)")
+    parser.add_argument("--host", default="10.0.0.1",
+                        help="ESP IP (default: 10.0.0.1)")
+    parser.add_argument("--port", type=int, default=8880,
+                        help="ESP 端口 (default: 8880)")
+    parser.add_argument("--local-port", type=int, default=0,
+                        help="UDP 本地端口 (default: 自动)")
+    parser.add_argument("--serial-port",
+                        help="串口 / SPP 蓝牙 (如 COM3)")
+    parser.add_argument("--baud", type=int, default=115200,
+                        help="波特率 (default: 115200)")
+
+    # BLE 参数
+    parser.add_argument("--ble-address",
+                        help="BLE 设备地址 (如 AA:BB:CC:DD:EE:FF)")
+    parser.add_argument("--ble-name",
+                        help="BLE 设备名称 (模糊匹配, 如 ESP32)")
+
+    # MAVLink 参数
+    parser.add_argument("--compass-id", type=int, default=0,
+                        choices=[0, 1, 2],
+                        help="磁力计: 0=主, 1=第二, 2=第三 (default: 0)")
+    parser.add_argument("--rate", type=int, default=50,
+                        help="请求频率 Hz (default: 50)")
+    parser.add_argument("--no-request", action="store_true",
+                        help="不主动请求数据流")
+
+    # 文件 I/O
+    parser.add_argument("--from-csv",
+                        help="从 CSV 文件加载数据 (跳过实时采集)")
+    parser.add_argument("--save-csv", default="",
+                        help="保存采集数据到 CSV")
+
+    # 可视化
+    parser.add_argument("--no-plot", action="store_true",
+                        help="不显示 3D 图")
+
+    args = parser.parse_args()
+
+    # Banner
+    print()
+    print("╔══════════════════════════════════════════════╗")
+    print("║     MagCal Tool — 磁力计椭球拟合校准        ║")
+    print("║     MAVLink → 采集 → 校准 → 参数输出        ║")
+    print("╚══════════════════════════════════════════════╝")
+
+    # ═══════ 数据来源 ═══════
+    if args.from_csv:
+        # 从文件加载
+        if not os.path.exists(args.from_csv):
+            print(f"[错误] 文件不存在: {args.from_csv}")
+            sys.exit(1)
+        data = load_csv(args.from_csv)
+    else:
+        # 实时采集
+        transport = build_transport(args)
+        print(f"\n  正在连接 {transport.name} ...")
+        if not transport.connect():
+            sys.exit(1)
+        print(f"  已连接 {transport.name}")
+
+        extractor = MagExtractor(
+            use_acc_gyro=False,
+            compass_id=args.compass_id
+        )
+
+        try:
+            data = collect_data(transport, extractor, args)
+        finally:
+            transport.close()
+            print("  连接已关闭")
+
+    # ═══════ 数据检查 ═══════
+    if len(data) < 50:
+        print(f"\n[错误] 数据点太少 ({len(data)}), 至少需要 50 点, 建议 500+")
+        sys.exit(1)
+
+    # 保存 CSV
+    if args.save_csv:
+        save_csv(data, args.save_csv)
+    elif not args.from_csv:
+        # 自动保存一份带时间戳的
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        auto_path = f"mag_data_{ts}.csv"
+        save_csv(data, auto_path)
+
+    # ═══════ 校准 ═══════
+    try:
+        result = compute_calibration(data)
+    except ValueError as e:
+        print(f"\n[校准失败] {e}")
+        sys.exit(1)
+
+    # ═══════ 可视化 ═══════
+    if not args.no_plot:
+        print("\n  正在生成 3D 可视化...")
+        plot_calibration(result)
+
+    print("\n  完成! 请将上述参数写入 MissionPlanner / QGC")
+    print()
+
+
+if __name__ == "__main__":
+    main()
