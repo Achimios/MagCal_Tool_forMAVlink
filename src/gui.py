@@ -4,10 +4,11 @@ tkinter + matplotlib 嵌入式 3D 实时散点 + 椭球拟合校准
 
 功能:
   - TCP / UDP / Serial / SPP / BLE 连接选择
+  - Serial / BLE 设备扫描 + 下拉选择
   - 实时 3D 磁力计散点图
-  - 角度过滤 (last 10 vecs) + MAV 频率限制
+  - 角度过滤 (last 10 vecs) + 数据包频率限制
   - 自动/手动椭球拟合校准
-  - 硬铁偏移 + 软铁矩阵 实时显示
+  - 硬铁偏移 + 3×3 软铁矩阵 实时显示
   - 一键复制 ArduPilot 参数
   - CSV 加载 / 保存
 """
@@ -28,6 +29,8 @@ import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+
+import serial.tools.list_ports
 
 from src.transport import (
     Transport, TCPTransport, UDPTransport, SerialTransport, BLETransport,
@@ -56,7 +59,7 @@ class MagCalGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("MagCal Tool — 磁力计椭球拟合校准")
-        self.root.geometry("1250x780")
+        self.root.geometry("1280x820")
         self.root.minsize(960, 620)
 
         # ─ State ─
@@ -75,20 +78,26 @@ class MagCalGUI:
         self._last_plot_time = 0.0
         self._plot_dirty = False
         self._params_text = ""
+        self._csv_loaded = False  # 当前数据是否来自 CSV
 
         # ─ Tkinter Variables ─
         self.transport_var = tk.StringVar(value="TCP")
         self.host_var = tk.StringVar(value="10.0.0.1")
         self.port_var = tk.StringVar(value="8880")
-        self.lport_var = tk.StringVar(value="0")
-        self.sport_var = tk.StringVar(value="COM3")
+        self.listen_port_var = tk.StringVar(value="14550")
+        self.serial_device_var = tk.StringVar(value="")
         self.baud_var = tk.StringVar(value="115200")
-        self.ble_var = tk.StringVar(value="ESP32")
+        self.ble_device_var = tk.StringVar(value="")
         self.compass_var = tk.StringVar(value="0 (主)")
         self.max_points_var = tk.IntVar(value=2000)
         self.refresh_var = tk.DoubleVar(value=2.0)
         self.min_angle_var = tk.DoubleVar(value=3.0)
         self.mav_rate_var = tk.IntVar(value=10)
+
+        # ─ Scan state ─
+        self._serial_ports: list[str] = []
+        self._ble_devices: list[tuple[str, str]] = []  # (address, name)
+        self._ble_scanning = False
 
         # ─ Build ─
         self._build_ui()
@@ -112,7 +121,7 @@ class MagCalGUI:
     # ═══════════ UI Construction ═══════════
 
     def _build_ui(self):
-        left = ttk.Frame(self.root, width=285)
+        left = ttk.Frame(self.root, width=300)
         left.pack(side=tk.LEFT, fill=tk.Y, padx=(8, 4), pady=8)
         left.pack_propagate(False)
 
@@ -133,21 +142,21 @@ class MagCalGUI:
             values=["TCP", "UDP", "Serial", "SPP", "BLE"],
             state="readonly", width=12,
         )
-        cb.grid(row=0, column=1, sticky=tk.EW, padx=2)
+        cb.grid(row=0, column=1, columnspan=2, sticky=tk.EW, padx=2)
         cb.bind("<<ComboboxSelected>>", self._on_transport_changed)
 
         self._conn_fields = ttk.Frame(conn)
-        self._conn_fields.grid(row=1, column=0, columnspan=2, sticky=tk.EW)
+        self._conn_fields.grid(row=1, column=0, columnspan=3, sticky=tk.EW)
 
         ttk.Label(conn, text="磁力计:").grid(row=2, column=0, sticky=tk.W)
         ttk.Combobox(
             conn, textvariable=self.compass_var,
             values=["0 (主)", "1 (第二)", "2 (第三)"],
             state="readonly", width=12,
-        ).grid(row=2, column=1, sticky=tk.EW, padx=2)
+        ).grid(row=2, column=1, columnspan=2, sticky=tk.EW, padx=2)
 
         bf = ttk.Frame(conn)
-        bf.grid(row=3, column=0, columnspan=2, pady=5)
+        bf.grid(row=3, column=0, columnspan=3, pady=5)
         self.connect_btn = ttk.Button(bf, text="🔗 连接", command=self._connect)
         self.connect_btn.pack(side=tk.LEFT, padx=2)
         self.disconnect_btn = ttk.Button(
@@ -160,10 +169,10 @@ class MagCalGUI:
         params = ttk.LabelFrame(parent, text="采集参数", padding=6)
         params.pack(fill=tk.X, pady=(0, 5))
         _spinbox_defs = [
-            ("最大点数:",    self.max_points_var, 500, 9999, 100),
-            ("刷新率 (Hz):", self.refresh_var,    0.5, 10.0, 0.5),
-            ("最小角度 (°):", self.min_angle_var, 1.0, 15.0, 0.5),
-            ("MAV频率 (Hz):", self.mav_rate_var,  5,   60,   5),
+            ("最大点数:",            self.max_points_var, 500, 9999, 100),
+            ("向量点刷新率 (Hz):",   self.refresh_var,    0.5, 10.0, 0.5),
+            ("向量最小间隔角 (°):",  self.min_angle_var,  1.0, 15.0, 0.5),
+            ("数据包最大频率 (Hz):", self.mav_rate_var,   5,   60,   5),
         ]
         for i, (label, var, lo, hi, step) in enumerate(_spinbox_defs):
             ttk.Label(params, text=label).grid(row=i, column=0, sticky=tk.W)
@@ -215,8 +224,8 @@ class MagCalGUI:
         rlf.pack(fill=tk.X, pady=(5, 0))
 
         self.result_text = tk.Text(
-            rlf, height=8, font=("Consolas", 9),
-            state=tk.DISABLED, wrap=tk.WORD, bg="#f5f5f5",
+            rlf, height=12, font=("Consolas", 10),
+            state=tk.DISABLED, wrap=tk.NONE, bg="#f5f5f5",
         )
         self.result_text.pack(fill=tk.X)
 
@@ -230,7 +239,7 @@ class MagCalGUI:
             rlf,
             text="💡 复制后: MissionPlanner → Config → Full Parameter List "
                  "→ 搜索参数名逐个修改 → Write Params",
-            foreground="gray", wraplength=550,
+            foreground="gray", wraplength=600,
         ).pack(anchor=tk.W)
 
     # ═══════════ Dynamic Transport Fields ═══════════
@@ -240,23 +249,115 @@ class MagCalGUI:
             w.destroy()
         t = self.transport_var.get()
         f = self._conn_fields
-        if t in ("TCP", "UDP"):
+
+        if t == "TCP":
             ttk.Label(f, text="Host:").grid(row=0, column=0, sticky=tk.W)
-            ttk.Entry(f, textvariable=self.host_var, width=15).grid(row=0, column=1, sticky=tk.EW, padx=2)
+            ttk.Entry(f, textvariable=self.host_var, width=16).grid(
+                row=0, column=1, columnspan=2, sticky=tk.EW, padx=2)
             ttk.Label(f, text="Port:").grid(row=1, column=0, sticky=tk.W)
-            ttk.Entry(f, textvariable=self.port_var, width=15).grid(row=1, column=1, sticky=tk.EW, padx=2)
-            if t == "UDP":
-                ttk.Label(f, text="Local Port:").grid(row=2, column=0, sticky=tk.W)
-                ttk.Entry(f, textvariable=self.lport_var, width=15).grid(row=2, column=1, sticky=tk.EW, padx=2)
+            ttk.Entry(f, textvariable=self.port_var, width=16).grid(
+                row=1, column=1, columnspan=2, sticky=tk.EW, padx=2)
+
+        elif t == "UDP":
+            ttk.Label(f, text="远程 Host:").grid(row=0, column=0, sticky=tk.W)
+            ttk.Entry(f, textvariable=self.host_var, width=16).grid(
+                row=0, column=1, columnspan=2, sticky=tk.EW, padx=2)
+            ttk.Label(f, text="远程端口:").grid(row=1, column=0, sticky=tk.W)
+            ttk.Entry(f, textvariable=self.port_var, width=16).grid(
+                row=1, column=1, columnspan=2, sticky=tk.EW, padx=2)
+            ttk.Label(f, text="本地端口:").grid(row=2, column=0, sticky=tk.W)
+            ttk.Entry(f, textvariable=self.listen_port_var, width=16).grid(
+                row=2, column=1, columnspan=2, sticky=tk.EW, padx=2)
+
         elif t in ("Serial", "SPP"):
-            ttk.Label(f, text="COM Port:").grid(row=0, column=0, sticky=tk.W)
-            ttk.Entry(f, textvariable=self.sport_var, width=15).grid(row=0, column=1, sticky=tk.EW, padx=2)
-            ttk.Label(f, text="Baud:").grid(row=1, column=0, sticky=tk.W)
-            ttk.Entry(f, textvariable=self.baud_var, width=15).grid(row=1, column=1, sticky=tk.EW, padx=2)
+            ttk.Label(f, text="设备:").grid(row=0, column=0, sticky=tk.W)
+            self._serial_combo = ttk.Combobox(
+                f, textvariable=self.serial_device_var, width=13,
+            )
+            self._serial_combo.grid(row=0, column=1, sticky=tk.EW, padx=2)
+            ttk.Button(
+                f, text="🔄", width=3, command=self._scan_serial_ports,
+            ).grid(row=0, column=2, padx=2)
+            ttk.Label(f, text="波特率:").grid(row=1, column=0, sticky=tk.W)
+            ttk.Combobox(
+                f, textvariable=self.baud_var,
+                values=["9600", "38400", "57600", "115200", "460800", "921600"],
+                width=13,
+            ).grid(row=1, column=1, columnspan=2, sticky=tk.EW, padx=2)
+            # 自动扫描一次
+            self._scan_serial_ports()
+
         elif t == "BLE":
-            ttk.Label(f, text="设备名称:").grid(row=0, column=0, sticky=tk.W)
-            ttk.Entry(f, textvariable=self.ble_var, width=15).grid(row=0, column=1, sticky=tk.EW, padx=2)
+            ttk.Label(f, text="设备:").grid(row=0, column=0, sticky=tk.W)
+            self._ble_combo = ttk.Combobox(
+                f, textvariable=self.ble_device_var, width=13,
+            )
+            self._ble_combo.grid(row=0, column=1, sticky=tk.EW, padx=2)
+            self._ble_scan_btn = ttk.Button(
+                f, text="🔄", width=3, command=self._scan_ble_devices,
+            )
+            self._ble_scan_btn.grid(row=0, column=2, padx=2)
+
         f.columnconfigure(1, weight=1)
+
+    # ═══════════ Device Scanning ═══════════
+
+    def _scan_serial_ports(self):
+        """扫描系统 COM 端口, 更新下拉列表"""
+        ports = sorted(p.device for p in serial.tools.list_ports.comports())
+        self._serial_ports = ports
+        if hasattr(self, "_serial_combo"):
+            self._serial_combo["values"] = ports
+            if ports and not self.serial_device_var.get():
+                self.serial_device_var.set(ports[0])
+
+    def _scan_ble_devices(self):
+        """后台扫描 BLE 设备, 更新下拉列表"""
+        if self._ble_scanning:
+            return
+        self._ble_scanning = True
+        if hasattr(self, "_ble_scan_btn"):
+            self._ble_scan_btn.config(state=tk.DISABLED)
+        self.status_conn.config(text="BLE: 正在扫描...")
+
+        def _worker():
+            devices: list[tuple[str, str]] = []
+            try:
+                import asyncio
+                from bleak import BleakScanner  # type: ignore
+
+                async def _scan():
+                    found = await BleakScanner.discover(timeout=4.0)
+                    return [(d.address, d.name or "(unnamed)") for d in found]
+
+                loop = asyncio.new_event_loop()
+                try:
+                    devices = loop.run_until_complete(_scan())
+                finally:
+                    loop.close()
+            except ImportError:
+                self.root.after(0, lambda: messagebox.showwarning(
+                    "BLE", "bleak 未安装, 请运行: pip install bleak"))
+            except Exception as e:
+                self.root.after(0, lambda: self.status_conn.config(
+                    text=f"BLE 扫描失败: {e}"))
+
+            self.root.after(0, lambda: self._on_ble_scan_done(devices))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_ble_scan_done(self, devices: list[tuple[str, str]]):
+        """BLE 扫描完成回调 (主线程)"""
+        self._ble_scanning = False
+        self._ble_devices = devices
+        if hasattr(self, "_ble_scan_btn"):
+            self._ble_scan_btn.config(state=tk.NORMAL)
+        display = [f"{name} ({addr})" for addr, name in devices]
+        if hasattr(self, "_ble_combo"):
+            self._ble_combo["values"] = display
+            if display and not self.ble_device_var.get():
+                self.ble_device_var.set(display[0])
+        self.status_conn.config(text=f"BLE: 发现 {len(devices)} 个设备")
 
     # ═══════════ Connect / Disconnect ═══════════
 
@@ -267,15 +368,29 @@ class MagCalGUI:
         elif t == "UDP":
             return UDPTransport(
                 self.host_var.get(), int(self.port_var.get()),
-                local_port=int(self.lport_var.get() or 0),
+                local_port=int(self.listen_port_var.get() or 0),
             )
         elif t in ("Serial", "SPP"):
-            return SerialTransport(self.sport_var.get(), int(self.baud_var.get()))
+            port = self.serial_device_var.get()
+            if not port:
+                raise ValueError("请先选择串口设备 (点击 🔄 扫描)")
+            return SerialTransport(port, int(self.baud_var.get()))
         elif t == "BLE":
-            return BLETransport(device_name=self.ble_var.get())
-        raise ValueError(f"未知: {t}")
+            sel = self.ble_device_var.get()
+            addr = ""
+            name = sel
+            if "(" in sel and sel.endswith(")"):
+                idx = sel.rfind("(")
+                addr = sel[idx + 1:-1]
+                name = sel[:idx].strip()
+            return BLETransport(address=addr, device_name=name)
+        raise ValueError(f"未知传输方式: {t}")
 
     def _connect(self):
+        # 连接时清除 CSV 加载的数据, 开始实时采集
+        if self._csv_loaded:
+            self._clear_data()
+
         try:
             transport = self._build_transport()
         except Exception as e:
@@ -296,6 +411,7 @@ class MagCalGUI:
             self.status_conn.config(text="连接: 失败!")
             return
         self.transport = transport
+        self._csv_loaded = False
         compass_id = int(self.compass_var.get()[0])
         self.extractor = MagExtractor(compass_id=compass_id)
 
@@ -521,12 +637,18 @@ class MagCalGUI:
         else:
             q = "较差 — 建议重新采集"
 
+        # 3×3 矩阵显示
+        m = iron
         txt = (
             f"硬铁偏移 (椭球中心):\n"
             f"  X = {hi[0]:+.2f}   Y = {hi[1]:+.2f}   Z = {hi[2]:+.2f}  mGauss\n\n"
-            f"软铁校正矩阵 (对称, det≈1):\n"
-            f"  DIA: [{iron[0,0]:.4f},  {iron[1,1]:.4f},  {iron[2,2]:.4f}]\n"
-            f"  ODI: [{iron[0,1]:.4f},  {iron[0,2]:.4f},  {iron[1,2]:.4f}]\n\n"
+            f"软铁校正矩阵 (对称, det≈1):            ArduPilot 参数名:\n"
+            f"  [{m[0,0]:+.5f}  {m[0,1]:+.5f}  {m[0,2]:+.5f}]"
+            f"      [DIA_X   ODI_X   ODI_Y]\n"
+            f"  [{m[1,0]:+.5f}  {m[1,1]:+.5f}  {m[1,2]:+.5f}]"
+            f"      [ODI_X   DIA_Y   ODI_Z]\n"
+            f"  [{m[2,0]:+.5f}  {m[2,1]:+.5f}  {m[2,2]:+.5f}]"
+            f"      [ODI_Y   ODI_Z   DIA_Z]\n\n"
             f"磁场: {fs:.1f} mGauss ({fs/10:.1f} µT)  |  "
             f"误差: {err:.2f}%  |  {q}\n"
             f"椭球半轴: [{semi[0]:.1f}, {semi[1]:.1f}, {semi[2]:.1f}]  |  "
@@ -574,6 +696,10 @@ class MagCalGUI:
     # ═══════════ File Operations ═══════════
 
     def _load_csv(self):
+        # 加载 CSV 前先断开连接
+        if self.collecting or self.transport:
+            self._disconnect()
+
         path = filedialog.askopenfilename(
             title="选择磁力计 CSV 文件",
             filetypes=[("CSV", "*.csv"), ("所有文件", "*.*")],
@@ -593,6 +719,7 @@ class MagCalGUI:
         self._filtered_count = 0
         self._new_since_cal = 0
         self._total_received = len(self.mag_points)
+        self._csv_loaded = True
 
         self._update_plot()
         self._recalculate()
@@ -623,6 +750,7 @@ class MagCalGUI:
         self._total_received = 0
         self._last_rate_time = 0.0
         self._params_text = ""
+        self._csv_loaded = False
         self._set_result("")
         self._update_plot()
 

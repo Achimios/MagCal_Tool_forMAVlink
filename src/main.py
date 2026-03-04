@@ -2,13 +2,51 @@
 main.py — MagCal Tool 入口
 MAVLink 磁力计数据 → 采集 → 椭球拟合校准 → 输出参数 + 3D 可视化
 
-用法:
-  python -m src.main                              # 启动 GUI (默认)
-  python -m src.main -t tcp --host 10.0.0.1 --port 8880
-  python -m src.main -t serial --serial-port COM3 --baud 115200
-  python -m src.main -t udp --host 10.0.0.1 --port 8880 --local-port 8881
-  python -m src.main -t ble --ble-name ESP32      # BLE 连接
-  python -m src.main --from-csv mag_data.csv     # 从文件加载 (CLI)
+═══════════════ 运行方式 ═══════════════
+
+  ● F5 一键运行 (VS Code):
+      左下角选 launch 配置 → 按 F5
+      配置在 .vscode/launch.json, 默认 "MagCal — GUI"
+
+  ● 终端 (推荐):
+      python -m src.main                           # 启动 GUI (默认, 无参数)
+      python -m src.main --from-csv test_mag.csv   # CLI 离线校准
+
+  ● CLI 实时模式 (命令行, 无 GUI):
+      python -m src.main -t tcp --host 10.0.0.1 --port 8880
+      python -m src.main -t serial --serial-port COM3 --baud 115200
+      python -m src.main -t udp --host 10.0.0.1 --port 8880 --local-port 8881
+      python -m src.main -t ble --ble-name ESP32
+
+═══════════════ 实现原理 ═══════════════
+
+  1. 数据链路:
+     飞控 → (Serial/TCP/UDP/BLE/SPP) → 本工具
+     Transport 层统一 connect/read/write/close 接口
+
+  2. MAVLink 解析:
+     pymavlink 增量解析 raw bytes → RAW_IMU / SCALED_IMU 消息
+     提取 xmag/ymag/zmag 三轴磁力计读数 (单位: mGauss)
+
+  3. 数据过滤:
+     - 数据包频率限制 (时间戳间隔过滤, 防止串口缓冲区爆发)
+     - 零值/小模长丢弃 (飞控未初始化)
+     - 角度过滤: 新向量与最近 10 个已接受向量中任一夹角 < 阈值 → 丢弃
+       (last_vec 不更新, 小角度震荡不会累积通过)
+
+  4. 椭球拟合 (calibration.py):
+     - MAD 离群点滤波 (中位数绝对偏差, 比 3σ 鲁棒)
+     - 最小二乘椭球拟合:
+         模型: ax²+by²+cz²+2dxy+2exz+2fyz+2gx+2hy+2iz = 1
+         解: v = (D^T D)^{-1} D^T 1
+     - 椭球中心 = -A^{-1}b  → 硬铁偏移 (Hard Iron Offset)
+     - 归一化: (m-h)^T (A/c_val) (m-h) = 1, c_val = 1 + h^T A h
+     - 对称平方根: S = V√Λ V^T  → 软铁矩阵 (Soft Iron)
+       归一化 det(iron)=1, 完美球体时 iron = I (单位矩阵)
+
+  5. ArduPilot 参数:
+     correct_field(): mag += offset; mag = iron * mag
+     因此 COMPASS_OFS = -center, DIA = 对角线, ODI = 非对角线
 """
 
 import argparse
