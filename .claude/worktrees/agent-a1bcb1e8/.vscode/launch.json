@@ -1,0 +1,59 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "MagCal — GUI",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "src.main",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "MagCal — 离线CSV测试",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "src.main",
+            "args": ["--from-csv", "test_mag.csv"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "MagCal — TCP连接",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "src.main",
+            "args": ["-t", "tcp", "--host", "10.0.0.1", "--port", "8880"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "MagCal — Serial连接",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "src.main",
+            "args": ["-t", "serial", "--serial-port", "COM3"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "MagCal — UDP连接",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "src.main",
+            "args": ["-t", "udp", "--host", "10.0.0.1", "--port", "8880"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "MagCal — BLE连接",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "src.main",
+            "args": ["-t", "ble", "--ble-name", "ESP32"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
+        }
+    ]
+}

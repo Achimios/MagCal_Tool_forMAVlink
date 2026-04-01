@@ -13,9 +13,9 @@ MAVLink 磁力计数据 → 采集 → 椭球拟合校准 → 输出参数 + 3D 
       python -m src.main --from-csv test_mag.csv   # CLI 离线校准
 
   ● CLI 实时模式 (命令行, 无 GUI):
-      python -m src.main -t tcp --host 10.0.0.1 --port 8880
+      python -m src.main -t tcp --host 10.0.0.1 --port 5761
       python -m src.main -t serial --serial-port COM3 --baud 115200
-      python -m src.main -t udp --host 10.0.0.1 --port 8880 --local-port 8881
+      python -m src.main -t udp --host 10.0.0.1 --port 5761 --local-port 14550
       python -m src.main -t ble --ble-name ESP32
 
 ═══════════════ 实现原理 ═══════════════
@@ -49,23 +49,34 @@ MAVLink 磁力计数据 → 采集 → 椭球拟合校准 → 输出参数 + 3D 
      因此 COMPASS_OFS = -center, DIA = 对角线, ODI = 非对角线
 """
 
-import argparse
-import sys
-import time
-import signal
-import os
-import numpy as np
+import argparse  # 命令行参数解析
+import sys  # sys.argv 命令行参数, sys.exit 退出
+import time  # time.monotonic 单调时钟, time.strftime 时间戳
+import signal  # Ctrl+C (SIGINT) 信号捕获
+import os  # os.path.exists 文件存在检查
+import numpy as np  # 数值计算 (数组操作)
 
-from src.transport import Transport, TCPTransport, UDPTransport, SerialTransport, BLETransport
-from src.mag_extract import MagExtractor
-from src.calibration import compute_calibration, plot_calibration
+# 本项目模块
+from src.transport import (
+    Transport,
+    TCPTransport,
+    UDPTransport,
+    SerialTransport,
+    BLETransport,
+)
+from src.mag_extract import MagExtractor  # MAVLink 解析 → 磁力计 xyz
+from src.calibration import (
+    compute_calibration,
+    plot_calibration,
+)  # 校准算法 + 3D 可视化
 
 
 # ────────── 全局控制 ──────────
-collecting = True
+collecting = True  # Ctrl+C 第一次设为 False → 结束采集开始校准
 
 
 def signal_handler(sig, frame):
+    """Ctrl+C 信号处理: 第一次 → 停止采集; 第二次 → 强制退出"""
     global collecting
     if collecting:
         print("\n\n  >>> Ctrl+C: 停止采集, 开始校准计算 <<<")
@@ -75,12 +86,13 @@ def signal_handler(sig, frame):
         sys.exit(1)
 
 
-signal.signal(signal.SIGINT, signal_handler)
+signal.signal(signal.SIGINT, signal_handler)  # 注册 Ctrl+C 处理函数
 
 
 # ────────── 构建 Transport ──────────
 def build_transport(args) -> Transport:
-    t = args.transport.lower()
+    """根据命令行参数创建对应的 Transport 实例"""
+    t = args.transport.lower()  # 统一小写比较
     if t == "tcp":
         return TCPTransport(args.host, args.port, timeout=2.0)
     elif t == "udp":
@@ -88,7 +100,7 @@ def build_transport(args) -> Transport:
             remote_host=args.host,
             remote_port=args.port,
             local_port=args.local_port,
-            timeout=0.5
+            timeout=0.5,
         )
     elif t in ("serial", "spp"):
         if not args.serial_port:
@@ -96,10 +108,11 @@ def build_transport(args) -> Transport:
             sys.exit(1)
         return SerialTransport(args.serial_port, args.baud, timeout=0.1)
     elif t == "ble":
+        # getattr 安全取属性: 参数可能未提供时返回 None
         return BLETransport(
-            address=getattr(args, 'ble_address', None) or "",
-            device_name=getattr(args, 'ble_name', None) or "",
-            timeout=10.0
+            address=getattr(args, "ble_address", None) or "",
+            device_name=getattr(args, "ble_name", None) or "",
+            timeout=10.0,  # BLE 扫描超时 10 秒
         )
     else:
         print(f"[错误] 未知 transport: {t}")
@@ -108,11 +121,14 @@ def build_transport(args) -> Transport:
 
 # ────────── 保存/加载 CSV ──────────
 def save_csv(data: np.ndarray, path: str):
+    """保存 Nx3 数据到 CSV (表头 mx,my,mz)"""
+    # comments="" 避免 numpy 默认在 header 前加 # 号
     np.savetxt(path, data, delimiter=",", header="mx,my,mz", comments="", fmt="%.2f")
     print(f"  [保存] {len(data)} 点 → {path}")
 
 
 def load_csv(path: str) -> np.ndarray:
+    """从 CSV 加载 Nx3 磁力计数据 (跳过第一行表头)"""
     data = np.loadtxt(path, delimiter=",", skiprows=1)
     print(f"  [加载] {len(data)} 点 ← {path}")
     return data
@@ -122,21 +138,24 @@ def load_csv(path: str) -> np.ndarray:
 def collect_data(transport: Transport, extractor: MagExtractor, args) -> np.ndarray:
     """实时采集磁力计数据, Ctrl+C 结束"""
 
-    # 请求数据流
+    # 向飞控请求指定频率的 MAVLink 数据流
     if not args.no_request:
-        interval_us = int(1e6 / args.rate)
+        interval_us = int(1e6 / args.rate)  # Hz → 微秒间隔
+        # 根据 compass_id 选择消息 ID: 0→RAW_IMU, 1→SCALED_IMU2, 2→SCALED_IMU3
         msg_id = {0: 27, 1: 116, 2: 129}.get(args.compass_id, 27)
-        extractor.request_message_interval(transport, msg_id=msg_id, interval_us=interval_us)
-        time.sleep(0.1)
+        extractor.request_message_interval(
+            transport, msg_id=msg_id, interval_us=interval_us
+        )
+        time.sleep(0.1)  # 等飞控响应
         extractor.request_data_stream(transport)
         time.sleep(0.1)
 
-    print(f"\n{'='*50}")
+    print(f"\n{'=' * 50}")
     print("  开始采集磁力计数据")
     print("  请缓慢转动飞控, 覆盖各个方向")
     print("  目标: 500+ 点, 覆盖球面")
     print("  按 Ctrl+C 结束采集并开始校准")
-    print(f"{'='*50}\n")
+    print(f"{'=' * 50}\n")
 
     mag_points: list[list[float]] = []
     last_print = time.monotonic()
@@ -162,7 +181,11 @@ def collect_data(transport: Transport, extractor: MagExtractor, args) -> np.ndar
             n = len(mag_points)
             last = mag_points[-1]
             bar = "█" * min(n // 20, 30)
-            print(f"\r  点数: {n:5d}  最新: ({last[0]:+7.1f}, {last[1]:+7.1f}, {last[2]:+7.1f})  {bar}", end="", flush=True)
+            print(
+                f"\r  点数: {n:5d}  最新: ({last[0]:+7.1f}, {last[1]:+7.1f}, {last[2]:+7.1f})  {bar}",
+                end="",
+                flush=True,
+            )
             last_print = now
 
     print(f"\n\n  采集完成: {len(mag_points)} 点\n")
@@ -171,9 +194,10 @@ def collect_data(transport: Transport, extractor: MagExtractor, args) -> np.ndar
 
 # ────────── 主函数 ──────────
 def main():
-    # 无参数 → 启动 GUI
+    # 无参数 → 启动 GUI (默认行为)
     if len(sys.argv) <= 1:
-        from src.gui import launch_gui
+        from src.gui import launch_gui  # 延迟导入避免 CLI 模式加载 tkinter
+
         launch_gui()
         return
 
@@ -184,10 +208,10 @@ def main():
         epilog="""
 示例:
   # TCP 连接 ESP 透传
-  python -m src.main -t tcp --host 10.0.0.1 --port 8880
+  python -m src.main -t tcp --host 10.0.0.1 --port 5761
 
   # UDP
-  python -m src.main -t udp --host 10.0.0.1 --port 8880 --local-port 8881
+  python -m src.main -t udp --host 10.0.0.1 --port 5761 --local-port 14550
 
   # 串口 / SPP 蓝牙
   python -m src.main -t serial --serial-port COM3 --baud 115200
@@ -201,48 +225,55 @@ def main():
 
   # 保存数据同时校准
   python -m src.main -t tcp --host 10.0.0.1 --port 8880 --save-csv mag_data.csv
-        """
+        """,
     )
 
     # 连接参数
-    parser.add_argument("-t", "--transport", default="tcp",
-                        choices=["tcp", "udp", "serial", "spp", "ble"],
-                        help="连接方式 (default: tcp)")
-    parser.add_argument("--host", default="10.0.0.1",
-                        help="ESP IP (default: 10.0.0.1)")
-    parser.add_argument("--port", type=int, default=8880,
-                        help="ESP 端口 (default: 8880)")
-    parser.add_argument("--local-port", type=int, default=0,
-                        help="UDP 本地端口 (default: 自动)")
-    parser.add_argument("--serial-port",
-                        help="串口 / SPP 蓝牙 (如 COM3)")
-    parser.add_argument("--baud", type=int, default=115200,
-                        help="波特率 (default: 115200)")
+    parser.add_argument(
+        "-t",
+        "--transport",
+        default="tcp",
+        choices=["tcp", "udp", "serial", "spp", "ble"],
+        help="连接方式 (default: tcp)",
+    )
+    parser.add_argument("--host", default="10.0.0.1", help="ESP IP (default: 10.0.0.1)")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=5761,
+        help="ESP 端口 (default: 5761, MAVLink 常用 5760/5761)",
+    )
+    parser.add_argument(
+        "--local-port", type=int, default=0, help="UDP 本地端口 (default: 自动)"
+    )
+    parser.add_argument("--serial-port", help="串口 / SPP 蓝牙 (如 COM3)")
+    parser.add_argument(
+        "--baud", type=int, default=115200, help="波特率 (default: 115200)"
+    )
 
     # BLE 参数
-    parser.add_argument("--ble-address",
-                        help="BLE 设备地址 (如 AA:BB:CC:DD:EE:FF)")
-    parser.add_argument("--ble-name",
-                        help="BLE 设备名称 (模糊匹配, 如 ESP32)")
+    parser.add_argument("--ble-address", help="BLE 设备地址 (如 AA:BB:CC:DD:EE:FF)")
+    parser.add_argument("--ble-name", help="BLE 设备名称 (模糊匹配, 如 ESP32)")
 
     # MAVLink 参数
-    parser.add_argument("--compass-id", type=int, default=0,
-                        choices=[0, 1, 2],
-                        help="磁力计: 0=主, 1=第二, 2=第三 (default: 0)")
-    parser.add_argument("--rate", type=int, default=50,
-                        help="请求频率 Hz (default: 50)")
-    parser.add_argument("--no-request", action="store_true",
-                        help="不主动请求数据流")
+    parser.add_argument(
+        "--compass-id",
+        type=int,
+        default=0,
+        choices=[0, 1, 2],
+        help="磁力计: 0=主, 1=第二, 2=第三 (default: 0)",
+    )
+    parser.add_argument(
+        "--rate", type=int, default=50, help="请求频率 Hz (default: 50)"
+    )
+    parser.add_argument("--no-request", action="store_true", help="不主动请求数据流")
 
     # 文件 I/O
-    parser.add_argument("--from-csv",
-                        help="从 CSV 文件加载数据 (跳过实时采集)")
-    parser.add_argument("--save-csv", default="",
-                        help="保存采集数据到 CSV")
+    parser.add_argument("--from-csv", help="从 CSV 文件加载数据 (跳过实时采集)")
+    parser.add_argument("--save-csv", default="", help="保存采集数据到 CSV")
 
     # 可视化
-    parser.add_argument("--no-plot", action="store_true",
-                        help="不显示 3D 图")
+    parser.add_argument("--no-plot", action="store_true", help="不显示 3D 图")
 
     args = parser.parse_args()
 
@@ -268,10 +299,7 @@ def main():
             sys.exit(1)
         print(f"  已连接 {transport.name}")
 
-        extractor = MagExtractor(
-            use_acc_gyro=False,
-            compass_id=args.compass_id
-        )
+        extractor = MagExtractor(use_acc_gyro=False, compass_id=args.compass_id)
 
         try:
             data = collect_data(transport, extractor, args)

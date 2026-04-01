@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(for f in *.md)",
+      "Bash(do echo \"=== $f ===\")",
+      "Read(//d/BaiduSyncdisk/Arduino/PIO_ESP_prj/MagCal_Tool/**)",
+      "Bash(done)",
+      "Bash(python -m py_compile)"
+    ]
+  },
+  "hooks": {
+    "OnFileEdit": {
+      "*.py": "python -m py_compile"
+    }
+  }
+}
